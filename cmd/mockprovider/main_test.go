@@ -1,0 +1,162 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const validBody = `{"model":"fast","messages":[{"role":"user","content":"hi"}]}`
+
+// doChat sends body to the chat handler and returns the recorded response.
+func doChat(t *testing.T, cfg config, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	m := &mock{cfg: cfg}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	m.chat(rec, req)
+	return rec
+}
+
+func TestChat(t *testing.T) {
+	tests := []struct {
+		name       string
+		cfg        config
+		body       string
+		wantStatus int
+		wantErr    string // expected error.type; empty means success
+	}{
+		{"success", config{ErrorRate: 0}, validBody, http.StatusOK, ""},
+		{"always fails", config{ErrorRate: 1}, validBody, http.StatusInternalServerError, "server_error"},
+		{"invalid JSON", config{}, "nope", http.StatusBadRequest, "invalid_request_error"},
+		{"empty messages", config{}, `{"model":"fast","messages":[]}`, http.StatusBadRequest, "invalid_request_error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doChat(t, tt.cfg, tt.body)
+
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+
+			var body struct {
+				Choices []struct{} `json:"choices"`
+				Error   *struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+				t.Fatalf("response is not valid JSON: %v", err)
+			}
+
+			if tt.wantErr == "" {
+				if len(body.Choices) != 1 {
+					t.Errorf("got %d choices, want 1", len(body.Choices))
+				}
+			} else if body.Error == nil || body.Error.Type != tt.wantErr {
+				t.Errorf("error = %+v, want type %q", body.Error, tt.wantErr)
+			}
+		})
+	}
+}
+
+// putConfig sends body to the PUT /admin/config handler.
+func putConfig(m *mock, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPut, "/admin/config", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	m.putAdminConfig(rec, req)
+	return rec
+}
+
+func TestGetAdminConfig(t *testing.T) {
+	want := config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0.1}
+	m := &mock{cfg: want}
+
+	rec := httptest.NewRecorder()
+	m.getAdminConfig(rec, httptest.NewRequest(http.MethodGet, "/admin/config", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var got config
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatalf("response is not valid JSON: %v", err)
+	}
+	if got != want {
+		t.Errorf("config = %+v, want %+v", got, want)
+	}
+}
+
+func TestPutAdminConfigPartialUpdate(t *testing.T) {
+	m := &mock{cfg: config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0}}
+
+	rec := putConfig(m, `{"error_rate":0.5}`)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body)
+	}
+	want := config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0.5}
+	if got := m.getConfig(); got != want {
+		t.Errorf("config = %+v, want %+v (only error_rate should change)", got, want)
+	}
+}
+
+func TestPutAdminConfigRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"error_rate above 1", `{"error_rate":2}`},
+		{"error_rate below 0", `{"error_rate":-0.1}`},
+		{"negative latency", `{"latency_ms":-5}`},
+		{"negative jitter", `{"jitter_ms":-1}`},
+		{"invalid JSON", `nope`},
+		{"wrong type", `{"latency_ms":"fast"}`},
+		{"body too large", `{"latency_ms":1` + strings.Repeat(" ", 2000) + `}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0.1}
+			m := &mock{cfg: before}
+
+			rec := putConfig(m, tt.body)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			if got := m.getConfig(); got != before {
+				t.Errorf("config changed to %+v, want it unchanged at %+v", got, before)
+			}
+		})
+	}
+}
+
+// TestConcurrentChatAndAdmin checks nothing by itself: run it with -race,
+// and the race detector fails it if config access isn't properly locked.
+func TestConcurrentChatAndAdmin(t *testing.T) {
+	m := &mock{cfg: config{}}
+	var wg sync.WaitGroup
+
+	for i := range 50 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(validBody))
+			m.chat(httptest.NewRecorder(), req)
+		}()
+		go func() {
+			defer wg.Done()
+			putConfig(m, fmt.Sprintf(`{"jitter_ms":%d}`, i))
+		}()
+	}
+	wg.Wait()
+}
