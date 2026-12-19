@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jason-zhl/baton/internal/api"
 )
 
 const validBody = `{"model":"fast","messages":[{"role":"user","content":"hi"}]}`
@@ -68,6 +70,62 @@ func TestChat(t *testing.T) {
 	}
 }
 
+func TestChatStream(t *testing.T) {
+	rec := doChat(t, config{}, `{"model":"fast","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
+	}
+	if !rec.Flushed {
+		t.Error("response was never flushed")
+	}
+
+	// Every event is "data: ...\n\n"; the body must end with the [DONE] event.
+	body := rec.Body.String()
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("body does not end with [DONE]:\n%s", body)
+	}
+	events := strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n")
+	events = events[:len(events)-1] // drop [DONE]
+
+	var content strings.Builder
+	for i, ev := range events {
+		data, ok := strings.CutPrefix(ev, "data: ")
+		if !ok {
+			t.Fatalf("event %d has no data prefix: %q", i, ev)
+		}
+		var c api.ChatChunk
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			t.Fatalf("event %d is not valid JSON: %v", i, err)
+		}
+		if c.Object != "chat.completion.chunk" || c.ID != "chatcmpl-mock-1" || c.Model != "fast" {
+			t.Errorf("event %d: object=%q id=%q model=%q", i, c.Object, c.ID, c.Model)
+		}
+		if len(c.Choices) != 1 {
+			t.Fatalf("event %d has %d choices, want 1", i, len(c.Choices))
+		}
+		ch := c.Choices[0]
+
+		last := i == len(events)-1
+		switch {
+		case i == 0 && ch.Delta.Role != "assistant":
+			t.Errorf("first chunk role = %q, want assistant", ch.Delta.Role)
+		case last && (ch.FinishReason == nil || *ch.FinishReason != "stop"):
+			t.Errorf("last chunk finish_reason = %v, want stop", ch.FinishReason)
+		case !last && ch.FinishReason != nil:
+			t.Errorf("event %d finish_reason = %q, want null", i, *ch.FinishReason)
+		}
+		content.WriteString(ch.Delta.Content)
+	}
+
+	if got, want := content.String(), "This is a mock response."; got != want {
+		t.Errorf("joined content = %q, want %q", got, want)
+	}
+}
+
 // putConfig sends body to the PUT /admin/config handler.
 func putConfig(m *mock, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPut, "/admin/config", strings.NewReader(body))
@@ -118,6 +176,7 @@ func TestPutAdminConfigRejected(t *testing.T) {
 		{"error_rate below 0", `{"error_rate":-0.1}`},
 		{"negative latency", `{"latency_ms":-5}`},
 		{"negative jitter", `{"jitter_ms":-1}`},
+		{"negative chunk delay", `{"chunk_delay_ms":-1}`},
 		{"invalid JSON", `nope`},
 		{"wrong type", `{"latency_ms":"fast"}`},
 		{"body too large", `{"latency_ms":1` + strings.Repeat(" ", 2000) + `}`},
@@ -168,11 +227,11 @@ func TestParseFlags(t *testing.T) {
 		wantAddr string
 		wantCfg  config
 	}{
-		{"defaults", nil, ":9000", config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0}},
+		{"defaults", nil, ":9000", config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0, ChunkDelayMs: 20}},
 		{
 			"all set",
-			[]string{"-addr", ":9001", "-latency", "1.5s", "-jitter", "0", "-error-rate", "0.25"},
-			":9001", config{LatencyMs: 1500, JitterMs: 0, ErrorRate: 0.25},
+			[]string{"-addr", ":9001", "-latency", "1.5s", "-jitter", "0", "-error-rate", "0.25", "-chunk-delay", "5ms"},
+			":9001", config{LatencyMs: 1500, JitterMs: 0, ErrorRate: 0.25, ChunkDelayMs: 5},
 		},
 	}
 
@@ -201,6 +260,7 @@ func TestParseFlagsRejected(t *testing.T) {
 		{"negative jitter", []string{"-jitter", "-5ms"}},
 		{"error rate above 1", []string{"-error-rate", "1.5"}},
 		{"error rate below 0", []string{"-error-rate", "-0.1"}},
+		{"negative chunk delay", []string{"-chunk-delay", "-1ms"}},
 		{"not a duration", []string{"-latency", "200"}},
 		{"unknown flag", []string{"-nope"}},
 		{"stray argument", []string{"extra"}},

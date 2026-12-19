@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,5 +186,200 @@ func TestChatReusesConnections(t *testing.T) {
 
 	if !slices.Equal(reused, []bool{false, true}) {
 		t.Errorf("connection reused = %v, want [false true]", reused)
+	}
+}
+
+// sseHandler returns a handler that sends each of lines as-is, flushing after each.
+func sseHandler(lines ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, l := range lines {
+			_, _ = io.WriteString(w, l)
+			w.(http.Flusher).Flush()
+		}
+	}
+}
+
+func chunkJSON(content string) string {
+	return `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",` +
+		`"choices":[{"index":0,"delta":{"content":"` + content + `"},"finish_reason":null}]}`
+}
+
+// recvAll reads s until Recv returns an error, and returns the joined content
+// and that error.
+func recvAll(t *testing.T, s Stream) (string, error) {
+	t.Helper()
+	var content strings.Builder
+	for {
+		c, err := s.Recv()
+		if err != nil {
+			return content.String(), err
+		}
+		if len(c.Choices) != 1 {
+			t.Fatalf("chunk has %d choices, want 1", len(c.Choices))
+		}
+		content.WriteString(c.Choices[0].Delta.Content)
+	}
+}
+
+func TestChatStreamReceivesChunks(t *testing.T) {
+	var gotStream any
+	var gotAccept string
+	sse := sseHandler(
+		": keep-alive comment\n\n",
+		"data: "+chunkJSON("Hel")+"\n\n",
+		"data:"+chunkJSON("lo")+"\r\n\r\n", // no space after "data:", and CRLF line endings
+		"event: ignored\n",
+		"data: "+chunkJSON("!")+"\n\n",
+		"data: [DONE]\n\n",
+	)
+	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("server could not decode request body: %v", err)
+		}
+		gotStream = body["stream"]
+		sse(w, r)
+	})
+
+	req := testRequest() // Stream is false here: ChatStream must turn it on
+	s, err := p.ChatStream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatStream returned error: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	content, err := recvAll(t, s)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Recv error = %v, want io.EOF", err)
+	}
+	if content != "Hello!" {
+		t.Errorf("content = %q, want Hello!", content)
+	}
+	if _, err := s.Recv(); !errors.Is(err, io.EOF) {
+		t.Errorf("Recv after [DONE] = %v, want io.EOF again", err)
+	}
+	if gotStream != true {
+		t.Errorf("stream sent as %v, want true", gotStream)
+	}
+	if gotAccept != "text/event-stream" {
+		t.Errorf("Accept = %q, want text/event-stream", gotAccept)
+	}
+}
+
+func TestChatStreamErrors(t *testing.T) {
+	tests := []struct {
+		name  string
+		lines []string
+		check func(t *testing.T, err error)
+	}{
+		{
+			"cut off before [DONE]",
+			[]string{"data: " + chunkJSON("Hel") + "\n\n"},
+			func(t *testing.T, err error) {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("error = %v, want io.ErrUnexpectedEOF", err)
+				}
+			},
+		},
+		{
+			"error event",
+			[]string{"data: " + chunkJSON("Hel") + "\n\n", `data: {"error":{"message":"overloaded","type":"server_error"}}` + "\n\n"},
+			func(t *testing.T, err error) {
+				var se *StreamError
+				if !errors.As(err, &se) || se.Type != "server_error" || se.Message != "overloaded" {
+					t.Errorf("error = %v, want *StreamError server_error/overloaded", err)
+				}
+			},
+		},
+		{
+			"invalid chunk",
+			[]string{"data: " + chunkJSON("Hel") + "\n\n", "data: {not json\n\n"},
+			func(t *testing.T, err error) {
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					t.Errorf("error = %v, want a JSON syntax error", err)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newProvider(t, "", sseHandler(tt.lines...))
+			s, err := p.ChatStream(context.Background(), testRequest())
+			if err != nil {
+				t.Fatalf("ChatStream returned error: %v", err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+
+			content, err := recvAll(t, s)
+			if content != "Hel" {
+				t.Errorf("content before the error = %q, want Hel", content)
+			}
+			tt.check(t, err)
+		})
+	}
+}
+
+func TestChatStreamUpstreamError(t *testing.T) {
+	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"slow down","type":"rate_limit"}}`)
+	})
+
+	s, err := p.ChatStream(context.Background(), testRequest())
+
+	var upErr *UpstreamError
+	if !errors.As(err, &upErr) || upErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("error = %v, want *UpstreamError with 429", err)
+	}
+	if s != nil {
+		t.Errorf("stream = %v, want nil on error", s)
+	}
+}
+
+// TestChatStreamCancel checks that cancelling the context unblocks a waiting
+// Recv, and that the provider sees the disconnect and can stop generating.
+func TestChatStreamCancel(t *testing.T) {
+	providerSawCancel := make(chan struct{})
+	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // so the server notices the disconnect
+		_, _ = io.WriteString(w, "data: "+chunkJSON("Hel")+"\n\n")
+		w.(http.Flusher).Flush()
+		select { // a stalled provider
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+			close(providerSawCancel)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := p.ChatStream(ctx, testRequest())
+	if err != nil {
+		t.Fatalf("ChatStream returned error: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.Recv(); err != nil {
+		t.Fatalf("first Recv returned error: %v", err)
+	}
+
+	time.AfterFunc(50*time.Millisecond, cancel) // cancel while the next Recv is blocked
+	start := time.Now()
+	_, err = s.Recv()
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Recv error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Recv took %v, want it to return soon after cancel", elapsed)
+	}
+
+	select {
+	case <-providerSawCancel:
+	case <-time.After(time.Second):
+		t.Error("provider never saw the cancellation")
 	}
 }

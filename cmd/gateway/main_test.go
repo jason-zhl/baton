@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +25,9 @@ type fakeProvider struct {
 	err    error
 	chatFn func(ctx context.Context, req api.ChatRequest) (*api.ChatResponse, error)
 	gotReq api.ChatRequest
+
+	stream    *fakeStream // returned by ChatStream
+	streamErr error       // if set, ChatStream fails with it instead
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -31,6 +38,123 @@ func (f *fakeProvider) Chat(ctx context.Context, req api.ChatRequest) (*api.Chat
 		return f.chatFn(ctx, req)
 	}
 	return f.resp, f.err
+}
+
+func (f *fakeProvider) ChatStream(ctx context.Context, req api.ChatRequest) (providers.Stream, error) {
+	f.gotReq = req
+	if f.streamErr != nil {
+		return nil, f.streamErr
+	}
+	f.stream.ctx = ctx
+	return f.stream, nil
+}
+
+// fakeStream calls recv for each Recv, with the stream's context and a count
+// of earlier calls.
+type fakeStream struct {
+	ctx    context.Context
+	recv   func(ctx context.Context, i int) (*api.ChatChunk, error)
+	calls  int
+	closed atomic.Bool // atomic: in the server test, Close runs on the server's goroutine
+}
+
+func (s *fakeStream) Recv() (*api.ChatChunk, error) {
+	i := s.calls
+	s.calls++
+	return s.recv(s.ctx, i)
+}
+
+func (s *fakeStream) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func contentChunk(content string) *api.ChatChunk {
+	return &api.ChatChunk{
+		ID: "c1", Object: "chat.completion.chunk", Model: "fast",
+		Choices: []api.ChunkChoice{{Delta: api.Delta{Content: content}}},
+	}
+}
+
+// scripted returns a stream that waits gap before each Recv, then sends one
+// chunk per entry in contents, then returns end. A nil end means the provider
+// stalls: Recv blocks until the context ends.
+func scripted(gap time.Duration, end error, contents ...string) *fakeStream {
+	return &fakeStream{recv: func(ctx context.Context, i int) (*api.ChatChunk, error) {
+		select {
+		case <-time.After(gap):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if i < len(contents) {
+			return contentChunk(contents[i]), nil
+		}
+		if end != nil {
+			return nil, end
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+}
+
+const streamBody = `{"model":"fast","messages":[{"role":"user","content":"hi"}],"stream":true}`
+
+// doStream sends a streaming request through the full router.
+func doStream(t *testing.T, p providers.Provider, idleTimeout time.Duration) *httptest.ResponseRecorder {
+	t.Helper()
+	s := &server{provider: p, timeout: time.Second, streamIdleTimeout: idleTimeout}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(streamBody))
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	return rec
+}
+
+// sseEvent is one event of a recorded stream: a content chunk, an error, or [DONE].
+type sseEvent struct {
+	content string
+	errType string
+	done    bool
+}
+
+// parseSSE splits a recorded SSE body into events. It fails the test on
+// anything that isn't a "data: ...\n\n" event.
+func parseSSE(t *testing.T, body string) []sseEvent {
+	t.Helper()
+	if body == "" {
+		return nil
+	}
+	if !strings.HasSuffix(body, "\n\n") {
+		t.Fatalf("body does not end with a blank line: %q", body)
+	}
+	var events []sseEvent
+	for _, raw := range strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n") {
+		data, ok := strings.CutPrefix(raw, "data: ")
+		if !ok {
+			t.Fatalf("event has no data prefix: %q", raw)
+		}
+		if data == "[DONE]" {
+			events = append(events, sseEvent{done: true})
+			continue
+		}
+		var ev struct {
+			Choices []api.ChunkChoice `json:"choices"`
+			Error   *struct {
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			t.Fatalf("event is not valid JSON: %v; data: %s", err, data)
+		}
+		switch {
+		case ev.Error != nil:
+			events = append(events, sseEvent{errType: ev.Error.Type})
+		case len(ev.Choices) == 1:
+			events = append(events, sseEvent{content: ev.Choices[0].Delta.Content})
+		default:
+			t.Fatalf("event is neither a chunk nor an error: %s", data)
+		}
+	}
+	return events
 }
 
 const validBody = `{"model":"fast","messages":[{"role":"user","content":"hi"}],"temperature":0}`
@@ -105,7 +229,7 @@ func TestChatRejectsBadRequests(t *testing.T) {
 	}{
 		{"invalid JSON", "nope"},
 		{"empty messages", `{"model":"fast","messages":[]}`},
-		{"streaming", `{"model":"fast","messages":[{"role":"user","content":"hi"}],"stream":true}`},
+		{"empty messages, streaming", `{"model":"fast","messages":[],"stream":true}`},
 	}
 
 	for _, tt := range tests {
@@ -198,5 +322,246 @@ func TestChatClientCancelled(t *testing.T) {
 
 	if rec.Body.Len() != 0 {
 		t.Errorf("wrote %q, want nothing for a cancelled client", rec.Body)
+	}
+}
+
+func TestChatStreamRelay(t *testing.T) {
+	p := &fakeProvider{stream: scripted(0, io.EOF, "Hel", "lo")}
+
+	rec := doStream(t, p, time.Second)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body)
+	}
+	for header, want := range map[string]string{
+		"Content-Type":     "text/event-stream",
+		"Cache-Control":    "no-cache",
+		"X-Baton-Provider": "fake",
+	} {
+		if got := rec.Header().Get(header); got != want {
+			t.Errorf("%s = %q, want %q", header, got, want)
+		}
+	}
+	if rec.Header().Get("X-Baton-Request-Id") == "" {
+		t.Error("X-Baton-Request-Id is missing")
+	}
+	if !rec.Flushed {
+		t.Error("response was never flushed")
+	}
+
+	want := []sseEvent{{content: "Hel"}, {content: "lo"}, {done: true}}
+	if got := parseSSE(t, rec.Body.String()); !slices.Equal(got, want) {
+		t.Errorf("events = %+v, want %+v", got, want)
+	}
+	if !p.gotReq.Stream {
+		t.Error("provider got stream=false, want true")
+	}
+	if !p.stream.closed.Load() {
+		t.Error("stream was not closed")
+	}
+}
+
+// TestChatStreamNoChunks: [DONE] straight away is odd, but a valid empty stream.
+func TestChatStreamNoChunks(t *testing.T) {
+	rec := doStream(t, &fakeProvider{stream: scripted(0, io.EOF)}, time.Second)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got, want := parseSSE(t, rec.Body.String()), []sseEvent{{done: true}}; !slices.Equal(got, want) {
+		t.Errorf("events = %+v, want %+v", got, want)
+	}
+}
+
+// TestChatStreamFailsBeforeFirstChunk: nothing has been sent yet, so the
+// client gets a normal JSON error with a real status code.
+func TestChatStreamFailsBeforeFirstChunk(t *testing.T) {
+	tests := []struct {
+		name       string
+		p          *fakeProvider
+		wantStatus int
+		wantType   string
+	}{
+		{
+			"provider 5xx",
+			&fakeProvider{streamErr: &providers.UpstreamError{StatusCode: 500, Body: []byte(`{}`)}},
+			http.StatusBadGateway, "upstream_error",
+		},
+		{
+			"provider 4xx passed through",
+			&fakeProvider{streamErr: &providers.UpstreamError{
+				StatusCode: 429, Body: []byte(`{"error":{"message":"slow down","type":"rate_limit_error"}}`),
+			}},
+			http.StatusTooManyRequests, "rate_limit_error",
+		},
+		{
+			"first Recv fails",
+			&fakeProvider{stream: scripted(0, errors.New("connection reset"))},
+			http.StatusBadGateway, "upstream_error",
+		},
+		{
+			"provider stalls before first chunk",
+			&fakeProvider{stream: scripted(0, nil)},
+			http.StatusGatewayTimeout, "timeout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			rec := doStream(t, tt.p, 50*time.Millisecond)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+			if got := errorType(t, rec); got != tt.wantType {
+				t.Errorf("error type = %q, want %q", got, tt.wantType)
+			}
+			if tt.p.stream != nil && !tt.p.stream.closed.Load() {
+				t.Error("stream was not closed")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("took %v, want the 50ms idle timeout to cut it off", elapsed)
+			}
+		})
+	}
+}
+
+// TestChatStreamFailsMidway: the 200 is already sent, so the failure becomes
+// an error event, and the stream ends without [DONE].
+func TestChatStreamFailsMidway(t *testing.T) {
+	tests := []struct {
+		name     string
+		end      error // nil: the provider stalls
+		wantType string
+	}{
+		{"provider error event", &providers.StreamError{Message: "overloaded", Type: "server_error"}, "server_error"},
+		{"connection dropped", errors.New("unexpected EOF"), "upstream_error"},
+		{"provider stalls", nil, "timeout"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &fakeProvider{stream: scripted(0, tt.end, "Hel")}
+
+			rec := doStream(t, p, 50*time.Millisecond)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200 (already sent before the failure)", rec.Code)
+			}
+			want := []sseEvent{{content: "Hel"}, {errType: tt.wantType}}
+			if got := parseSSE(t, rec.Body.String()); !slices.Equal(got, want) {
+				t.Errorf("events = %+v, want %+v", got, want)
+			}
+			if !p.stream.closed.Load() {
+				t.Error("stream was not closed")
+			}
+		})
+	}
+}
+
+// TestChatStreamIdleTimerResets: chunks arrive every 30ms, so the whole stream
+// takes longer than the 100ms idle timeout, but no single gap does.
+func TestChatStreamIdleTimerResets(t *testing.T) {
+	p := &fakeProvider{stream: scripted(30*time.Millisecond, io.EOF, "a", "b", "c", "d", "e")}
+
+	start := time.Now()
+	rec := doStream(t, p, 100*time.Millisecond)
+
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+		t.Fatalf("stream took %v; it must outlast the idle timeout for this test to mean anything", elapsed)
+	}
+	want := []sseEvent{{content: "a"}, {content: "b"}, {content: "c"}, {content: "d"}, {content: "e"}, {done: true}}
+	if got := parseSSE(t, rec.Body.String()); !slices.Equal(got, want) {
+		t.Errorf("events = %+v, want %+v", got, want)
+	}
+}
+
+// TestChatStreamClientCancelled: nothing is written once the client has gone.
+func TestChatStreamClientCancelled(t *testing.T) {
+	p := &fakeProvider{stream: scripted(time.Hour, io.EOF, "Hel")} // only the cancel can end it
+	s := &server{provider: p, timeout: time.Second, streamIdleTimeout: time.Minute}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(streamBody)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	s.chat(rec, req)
+
+	if rec.Body.Len() != 0 {
+		t.Errorf("wrote %q, want nothing for a cancelled client", rec.Body)
+	}
+	if !p.stream.closed.Load() {
+		t.Error("stream was not closed")
+	}
+}
+
+// TestChatStreamOverHTTP runs the gateway as a real server. It checks that the
+// first chunk reaches the client while the provider is still holding back the
+// rest (so it was flushed, not buffered), and that hanging up cancels the
+// upstream stream.
+func TestChatStreamOverHTTP(t *testing.T) {
+	upstreamCancelled := make(chan struct{})
+	stream := &fakeStream{recv: func(ctx context.Context, i int) (*api.ChatChunk, error) {
+		if i == 0 {
+			return contentChunk("Hel"), nil
+		}
+		<-ctx.Done() // hold back everything else until the client hangs up
+		close(upstreamCancelled)
+		return nil, ctx.Err()
+	}}
+	// The idle timeout only matters if the test fails: it unblocks the handler
+	// so srv.Close in Cleanup doesn't wait long.
+	s := &server{provider: &fakeProvider{stream: stream}, timeout: time.Second, streamIdleTimeout: 3 * time.Second}
+	srv := httptest.NewServer(s.routes())
+	t.Cleanup(srv.Close)
+
+	// Everything up to the first line runs under the 1s limit. Without a flush
+	// even the response headers stay buffered, so Post itself would block.
+	type result struct {
+		resp *http.Response
+		line string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		resp, err := srv.Client().Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(streamBody))
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		line, err := bufio.NewReader(resp.Body).ReadString('\n')
+		got <- result{resp, line, err}
+	}()
+	var res result
+	select {
+	case res = <-got:
+	case <-time.After(time.Second):
+		t.Fatal("first chunk never arrived: it was buffered, not flushed")
+	}
+	if res.err != nil {
+		t.Fatalf("reading the first chunk: %v", res.err)
+	}
+	if !strings.HasPrefix(res.line, "data: ") || !strings.Contains(res.line, `"Hel"`) {
+		t.Errorf("first line = %q, want the Hel chunk", res.line)
+	}
+
+	_ = res.resp.Body.Close() // the client hangs up mid-stream
+
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("the upstream stream was never cancelled after the client hung up")
+	}
+	deadline := time.Now().Add(time.Second)
+	for !stream.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond) // Close runs as the handler returns
+	}
+	if !stream.closed.Load() {
+		t.Error("stream was not closed")
 	}
 }

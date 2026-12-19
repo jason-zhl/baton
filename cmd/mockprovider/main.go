@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,15 +20,16 @@ import (
 )
 
 type config struct {
-	LatencyMs int     `json:"latency_ms"`
-	JitterMs  int     `json:"jitter_ms"`
-	ErrorRate float64 `json:"error_rate"`
+	LatencyMs    int     `json:"latency_ms"`
+	JitterMs     int     `json:"jitter_ms"`
+	ErrorRate    float64 `json:"error_rate"`
+	ChunkDelayMs int     `json:"chunk_delay_ms"`
 }
 
 // validate reports whether the config values are in range.
 func (c config) validate() error {
-	if c.LatencyMs < 0 || c.JitterMs < 0 {
-		return errors.New("latency_ms and jitter_ms must be >= 0")
+	if c.LatencyMs < 0 || c.JitterMs < 0 || c.ChunkDelayMs < 0 {
+		return errors.New("latency_ms, jitter_ms and chunk_delay_ms must be >= 0")
 	}
 	if c.ErrorRate < 0 || c.ErrorRate > 1 {
 		return errors.New("error_rate must be between 0 and 1")
@@ -41,6 +43,10 @@ func (c config) delay() time.Duration {
 		d += rand.IntN(2*c.JitterMs+1) - c.JitterMs
 	}
 	return time.Duration(max(d, 0)) * time.Millisecond
+}
+
+func (c config) chunkDelay() time.Duration {
+	return time.Duration(c.ChunkDelayMs) * time.Millisecond
 }
 
 type mock struct {
@@ -69,6 +75,72 @@ func errorBody(errType, msg string) map[string]any {
 	return map[string]any{
 		"error": map[string]any{"message": msg, "type": errType},
 	}
+}
+
+// writeEvent sends v as one SSE event and flushes it to the client right away.
+// An error means the client is gone.
+func writeEvent(w http.ResponseWriter, f http.Flusher, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		return err
+	}
+	f.Flush()
+	return nil
+}
+
+// stream sends reply as a series of SSE chunks in OpenAI's streaming format,
+// pausing cfg.chunkDelay() between chunks, and ends with "data: [DONE]".
+func stream(w http.ResponseWriter, r *http.Request, cfg config, model, reply string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, errorBody("server_error", "streaming unsupported"))
+		return
+	}
+
+	// Headers must be set before the first write, which sends 200.
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+
+	// Every chunk in one stream shares the same id and created time.
+	base := api.ChatChunk{
+		ID:      "chatcmpl-mock-1",
+		Object:  "chat.completion.chunk",
+		Created: time.Now().Unix(),
+		Model:   model,
+	}
+	chunk := func(d api.Delta, finishReason *string) api.ChatChunk {
+		c := base
+		c.Choices = []api.ChunkChoice{{Index: 0, Delta: d, FinishReason: finishReason}}
+		return c
+	}
+
+	if err := writeEvent(w, flusher, chunk(api.Delta{Role: "assistant"}, nil)); err != nil {
+		return
+	}
+
+	for i, piece := range strings.SplitAfter(reply, " ") {
+		if i > 0 {
+			select {
+			case <-time.After(cfg.chunkDelay()):
+			case <-r.Context().Done():
+				slog.Debug("stream cancelled", "reason", r.Context().Err())
+				return
+			}
+		}
+		if err := writeEvent(w, flusher, chunk(api.Delta{Content: piece}, nil)); err != nil {
+			return
+		}
+	}
+
+	stop := "stop"
+	if err := writeEvent(w, flusher, chunk(api.Delta{}, &stop)); err != nil {
+		return
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	flusher.Flush()
 }
 
 // chat handles a POST /v1/chat/completions endpoint
@@ -100,6 +172,11 @@ func (m *mock) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reply := "This is a mock response."
+	if req.Stream {
+		stream(w, r, cfg, req.Model, reply)
+		return
+	}
+
 	resp := api.ChatResponse{
 		ID:      "chatcmpl-mock-1",
 		Object:  "chat.completion",
@@ -150,7 +227,8 @@ func (m *mock) putAdminConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.cfg = cfg
-	slog.Info("config updated", "latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs, "error_rate", cfg.ErrorRate)
+	slog.Info("config updated", "latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs,
+		"error_rate", cfg.ErrorRate, "chunk_delay_ms", cfg.ChunkDelayMs)
 	writeJSON(w, http.StatusOK, cfg)
 }
 
@@ -163,6 +241,7 @@ func parseFlags(args []string) (addr string, cfg config, err error) {
 	latency := fs.Duration("latency", 200*time.Millisecond, "base response latency")
 	jitter := fs.Duration("jitter", 50*time.Millisecond, "random latency added or removed, up to this much")
 	fs.Float64Var(&cfg.ErrorRate, "error-rate", 0, "fraction of requests that fail with a 500, from 0 to 1")
+	chunkDelay := fs.Duration("chunk-delay", 20*time.Millisecond, "pause between streamed chunks")
 	if err := fs.Parse(args); err != nil {
 		return "", config{}, err
 	}
@@ -172,6 +251,7 @@ func parseFlags(args []string) (addr string, cfg config, err error) {
 
 	cfg.LatencyMs = int(latency.Milliseconds())
 	cfg.JitterMs = int(jitter.Milliseconds())
+	cfg.ChunkDelayMs = int(chunkDelay.Milliseconds())
 	if err := cfg.validate(); err != nil {
 		return "", config{}, err
 	}
@@ -200,7 +280,8 @@ func main() {
 	r.Put("/admin/config", m.putAdminConfig)
 
 	slog.Info("mock provider listening", "addr", addr,
-		"latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs, "error_rate", cfg.ErrorRate)
+		"latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs, "error_rate", cfg.ErrorRate,
+		"chunk_delay_ms", cfg.ChunkDelayMs)
 	if err := http.ListenAndServe(addr, r); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)

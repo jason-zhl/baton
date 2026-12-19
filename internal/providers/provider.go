@@ -12,6 +12,26 @@ import (
 type Provider interface {
 	Name() string
 	Chat(ctx context.Context, req api.ChatRequest) (*api.ChatResponse, error)
+	ChatStream(ctx context.Context, req api.ChatRequest) (Stream, error)
+}
+
+// Stream is an open streamed response. The caller must Close it.
+type Stream interface {
+	// Recv returns the next chunk. It returns io.EOF after the provider's
+	// final [DONE], and any other error if the stream broke partway through.
+	Recv() (*api.ChatChunk, error)
+	Close() error
+}
+
+// StreamError is an error event a provider sent partway through a stream,
+// after the 200 status was already sent.
+type StreamError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
+func (e *StreamError) Error() string {
+	return fmt.Sprintf("provider stream error (%s): %s", e.Type, e.Message)
 }
 
 // UpstreamError means the provider answered, but with a non-200 status.

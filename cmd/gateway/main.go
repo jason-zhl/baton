@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,8 +20,9 @@ import (
 
 // server holds the gateway's dependencies. One is shared by all requests.
 type server struct {
-	provider providers.Provider
-	timeout  time.Duration // limit for each provider call
+	provider          providers.Provider
+	timeout           time.Duration
+	streamIdleTimeout time.Duration
 }
 
 // routes builds the router. It's separate from main so tests can use it.
@@ -45,14 +48,14 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "messages must not be empty"))
 		return
 	}
+
 	if req.Stream {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "streaming is not supported yet"))
+		s.chatStream(w, r, req)
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-
 	resp, err := s.provider.Chat(ctx, req)
 	if err != nil {
 		writeProviderError(w, r, err)
@@ -61,6 +64,99 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("X-Baton-Provider", s.provider.Name())
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// chatStream relays a streamed completion from the provider to the client as
+// server-sent events, flushing each chunk as soon as it arrives.
+func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.ChatRequest) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	idle := time.AfterFunc(s.streamIdleTimeout, cancel)
+	defer idle.Stop()
+
+	// idleTimedOut reports whether the idle timer ended ctx: ctx is done,
+	// but the client's own context is not.
+	idleTimedOut := func() bool { return ctx.Err() != nil && r.Context().Err() == nil }
+
+	// Until the first byte goes out, a failure can still get a proper status code.
+	failBeforeStart := func(err error) {
+		if idleTimedOut() {
+			writeJSON(w, http.StatusGatewayTimeout, errorBody("timeout", "provider stopped responding"))
+			return
+		}
+		writeProviderError(w, r, err)
+	}
+
+	stream, err := s.provider.ChatStream(ctx, req)
+	if err != nil {
+		failBeforeStart(err)
+		return
+	}
+	defer func() { _ = stream.Close() }()
+
+	// Wait for the first chunk before sending headers, so a provider that
+	// connects and then fails still gets a 502/504 instead of a broken 200.
+	// io.EOF here is a stream with no chunks: odd, but not an error.
+	chunk, err := stream.Recv()
+	if err != nil && !errors.Is(err, io.EOF) {
+		failBeforeStart(err)
+		return
+	}
+	idle.Reset(s.streamIdleTimeout)
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Baton-Provider", s.provider.Name())
+	w.WriteHeader(http.StatusOK)
+	// ResponseController finds the real writer's Flush even through middleware
+	// that wraps the ResponseWriter, where w.(http.Flusher) could fail.
+	rc := http.NewResponseController(w)
+
+	for err == nil {
+		if werr := writeEvent(w, rc, chunk); werr != nil {
+			slog.Debug("client gone mid-stream", "err", werr)
+			return
+		}
+		chunk, err = stream.Recv()
+		idle.Reset(s.streamIdleTimeout)
+	}
+
+	if errors.Is(err, io.EOF) {
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		_ = rc.Flush() // client gone if these fail; nothing to do
+		return
+	}
+
+	// The stream broke after the 200 went out. The status can't change now, so
+	// send an error event and end without [DONE]: the client can tell the
+	// reply is incomplete.
+	if r.Context().Err() != nil {
+		slog.Debug("client cancelled mid-stream", "err", err)
+		return
+	}
+	errType, msg := "upstream_error", "provider stream failed"
+	var se *providers.StreamError
+	switch {
+	case idleTimedOut():
+		errType, msg = "timeout", "provider stopped responding"
+	case errors.As(err, &se):
+		errType, msg = se.Type, se.Message
+	}
+	slog.Warn("stream broke mid-way", "err", err)
+	_ = writeEvent(w, rc, errorBody(errType, msg))
+}
+
+// writeEvent sends v as one SSE event and flushes it to the client.
+// An error means the client is gone.
+func writeEvent(w io.Writer, rc *http.ResponseController, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		return err
+	}
+	return rc.Flush()
 }
 
 // writeProviderError turns a failed provider call into the right response for the client.
@@ -109,6 +205,7 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	upstream := flag.String("upstream", "http://localhost:9000/v1", "base URL of the OpenAI-compatible provider")
 	timeout := flag.Duration("timeout", 10*time.Second, "timeout for each provider call")
+	streamIdleTimeout := flag.Duration("stream-idle-timeout", 30*time.Second, "stop a stream if nothing arrives from the provider for this long")
 	flag.Parse()
 
 	// One shared client for the whole process, so connections are pooled and reused.
@@ -118,8 +215,9 @@ func main() {
 	client := &http.Client{Transport: transport}
 
 	s := &server{
-		provider: providers.NewOpenAICompatible("mock", *upstream, "", client),
-		timeout:  *timeout,
+		provider:          providers.NewOpenAICompatible("mock", *upstream, "", client),
+		timeout:           *timeout,
+		streamIdleTimeout: *streamIdleTimeout,
 	}
 
 	slog.Info("gateway listening", "addr", *addr, "upstream", *upstream)
