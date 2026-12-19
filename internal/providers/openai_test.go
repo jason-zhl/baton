@@ -45,8 +45,10 @@ func TestChatSendsRequestAndDecodesResponse(t *testing.T) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		gotContentType = r.Header.Get("Content-Type")
-		json.NewDecoder(r.Body).Decode(&gotBody)
-		io.WriteString(w, okResponse)
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("server could not decode request body: %v", err) // Errorf, not Fatalf: this runs on the server's goroutine
+		}
+		_, _ = io.WriteString(w, okResponse)
 	})
 
 	resp, err := p.Chat(context.Background(), testRequest())
@@ -83,7 +85,7 @@ func TestChatOmitsAuthWithoutKey(t *testing.T) {
 	var gotAuth string
 	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		io.WriteString(w, okResponse)
+		_, _ = io.WriteString(w, okResponse)
 	})
 
 	if _, err := p.Chat(context.Background(), testRequest()); err != nil {
@@ -100,7 +102,7 @@ func TestChatUpstreamError(t *testing.T) {
 			body := `{"error":{"message":"nope","type":"x"}}`
 			p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(status)
-				io.WriteString(w, body)
+				_, _ = io.WriteString(w, body)
 			})
 
 			_, err := p.Chat(context.Background(), testRequest())
@@ -121,7 +123,7 @@ func TestChatUpstreamError(t *testing.T) {
 
 func TestChatInvalidResponseJSON(t *testing.T) {
 	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "not json")
+		_, _ = io.WriteString(w, "not json")
 	})
 
 	_, err := p.Chat(context.Background(), testRequest())
@@ -136,7 +138,7 @@ func TestChatTimeout(t *testing.T) {
 	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
 		// Read the body first: Go's server only notices a client disconnect
 		// (and cancels r.Context) once the request body has been read.
-		io.Copy(io.Discard, r.Body)
+		_, _ = io.Copy(io.Discard, r.Body)
 		select { // a provider that is too slow, but stops when the caller hangs up
 		case <-time.After(5 * time.Second):
 		case <-r.Context().Done():
@@ -164,10 +166,10 @@ func TestChatReusesConnections(t *testing.T) {
 	// separate chunk. The decoder stops after the JSON value without reading the
 	// newline, so unless Chat drains the body, the connection can't be reused.
 	p := newProvider(t, "", func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, okResponse)
+		_, _ = io.WriteString(w, okResponse)
 		w.(http.Flusher).Flush()
 		time.Sleep(20 * time.Millisecond)
-		io.WriteString(w, "\n")
+		_, _ = io.WriteString(w, "\n")
 	})
 
 	var reused []bool

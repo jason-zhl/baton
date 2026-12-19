@@ -193,7 +193,7 @@ func main() {
 	r.Use(middleware.Recoverer)
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	})
 	r.Post("/v1/chat/completions", m.chat)
 	r.Get("/admin/config", m.getAdminConfig)

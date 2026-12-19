@@ -46,8 +46,10 @@ func (p *OpenAICompatible) Chat(ctx context.Context, req api.ChatRequest) (*api.
 		return nil, err // network error, or ctx cancelled / timed out
 	}
 	defer func() {
-		io.Copy(io.Discard, resp.Body) // read to the end so the connection can be reused
-		resp.Body.Close()
+		// Errors are ignored: the response is already handled, and a failure here
+		// only means the connection won't be reused.
+		_, _ = io.Copy(io.Discard, resp.Body) // read to the end so the connection can be reused
+		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {

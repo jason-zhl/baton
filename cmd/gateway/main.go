@@ -29,7 +29,7 @@ func (s *server) routes() http.Handler {
 	r.Use(requestIDHeader) // must come after RequestID, which creates the ID
 	r.Use(middleware.Recoverer)
 
-	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
 	r.Post("/v1/chat/completions", s.chat)
 	return r
 }
@@ -76,7 +76,7 @@ func writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
 		// The provider rejected the request itself: pass its answer through.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(upErr.StatusCode)
-		w.Write(upErr.Body)
+		_, _ = w.Write(upErr.Body) // client gone if this fails; nothing to do
 	default:
 		slog.Warn("provider call failed", "err", err)
 		writeJSON(w, http.StatusBadGateway, errorBody("upstream_error", "provider request failed"))
