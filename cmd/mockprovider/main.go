@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -152,8 +154,40 @@ func (m *mock) putAdminConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cfg)
 }
 
+// parseFlags reads the listen address and starting config from args
+// (os.Args[1:] in main). The config can still be changed later through
+// PUT /admin/config.
+func parseFlags(args []string) (addr string, cfg config, err error) {
+	fs := flag.NewFlagSet("mockprovider", flag.ContinueOnError)
+	fs.StringVar(&addr, "addr", ":9000", "listen address")
+	latency := fs.Duration("latency", 200*time.Millisecond, "base response latency")
+	jitter := fs.Duration("jitter", 50*time.Millisecond, "random latency added or removed, up to this much")
+	fs.Float64Var(&cfg.ErrorRate, "error-rate", 0, "fraction of requests that fail with a 500, from 0 to 1")
+	if err := fs.Parse(args); err != nil {
+		return "", config{}, err
+	}
+	if fs.NArg() > 0 {
+		return "", config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	cfg.LatencyMs = int(latency.Milliseconds())
+	cfg.JitterMs = int(jitter.Milliseconds())
+	if err := cfg.validate(); err != nil {
+		return "", config{}, err
+	}
+	return addr, cfg, nil
+}
+
 func main() {
-	m := &mock{cfg: config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0.1}}
+	addr, cfg, err := parseFlags(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mockprovider:", err)
+		os.Exit(2)
+	}
+	m := &mock{cfg: cfg}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -165,8 +199,8 @@ func main() {
 	r.Get("/admin/config", m.getAdminConfig)
 	r.Put("/admin/config", m.putAdminConfig)
 
-	addr := ":9000"
-	slog.Info("mock provider listening", "addr", addr)
+	slog.Info("mock provider listening", "addr", addr,
+		"latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs, "error_rate", cfg.ErrorRate)
 	if err := http.ListenAndServe(addr, r); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)

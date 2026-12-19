@@ -160,3 +160,57 @@ func TestConcurrentChatAndAdmin(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestParseFlags(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantAddr string
+		wantCfg  config
+	}{
+		{"defaults", nil, ":9000", config{LatencyMs: 200, JitterMs: 50, ErrorRate: 0}},
+		{
+			"all set",
+			[]string{"-addr", ":9001", "-latency", "1.5s", "-jitter", "0", "-error-rate", "0.25"},
+			":9001", config{LatencyMs: 1500, JitterMs: 0, ErrorRate: 0.25},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, cfg, err := parseFlags(tt.args)
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			if addr != tt.wantAddr {
+				t.Errorf("addr = %q, want %q", addr, tt.wantAddr)
+			}
+			if cfg != tt.wantCfg {
+				t.Errorf("cfg = %+v, want %+v", cfg, tt.wantCfg)
+			}
+		})
+	}
+}
+
+func TestParseFlagsRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"negative latency", []string{"-latency", "-1s"}},
+		{"negative jitter", []string{"-jitter", "-5ms"}},
+		{"error rate above 1", []string{"-error-rate", "1.5"}},
+		{"error rate below 0", []string{"-error-rate", "-0.1"}},
+		{"not a duration", []string{"-latency", "200"}},
+		{"unknown flag", []string{"-nope"}},
+		{"stray argument", []string{"extra"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, _, err := parseFlags(tt.args); err == nil {
+				t.Errorf("parseFlags(%v) succeeded, want error", tt.args)
+			}
+		})
+	}
+}
