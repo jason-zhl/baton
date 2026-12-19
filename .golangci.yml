@@ -1,0 +1,11 @@
+# golangci-lint configuration. Used both locally (`golangci-lint run`) and in CI.
+version: "2"
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+
+formatters:
+  # `golangci-lint run` reports any file that isn't gofmt-formatted.
+  enable:
+    - gofmt
