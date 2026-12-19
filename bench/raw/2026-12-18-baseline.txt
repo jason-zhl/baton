@@ -1,0 +1,98 @@
+Raw k6 output for bench/results/2026-12-18-baseline.md
+Commit 9bef7b7. Mock: -latency 50ms -jitter 0 -error-rate 0. Load: 500 req/s for 60 s.
+
+======================================================================
+RUN 1: direct to mock (TARGET=http://localhost:9000)
+======================================================================
+     execution: local
+        script: bench/chat.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 1000 max VUs, 1m30s max duration (incl. graceful stop):
+              * baseline: 500.00 iterations/s for 1m0s (maxVUs: 100-1000, gracefulStop: 30s)
+
+
+
+  █ THRESHOLDS 
+
+    http_req_failed
+    ✓ 'rate<0.001' rate=0.00%
+
+
+  █ TOTAL RESULTS 
+
+    checks_total.......: 30001   499.581975/s
+    checks_succeeded...: 100.00% 30001 out of 30001
+    checks_failed......: 0.00%   0 out of 30001
+
+    ✓ status is 200
+
+    HTTP
+    http_req_duration..............: avg=51.32ms min=50ms med=50.43ms p(90)=52.11ms p(95)=54.43ms p(99)=70.23ms max=139.48ms
+      { expected_response:true }...: avg=51.32ms min=50ms med=50.43ms p(90)=52.11ms p(95)=54.43ms p(99)=70.23ms max=139.48ms
+    http_req_failed................: 0.00%  0 out of 30001
+    http_reqs......................: 30001  499.581975/s
+
+    EXECUTION
+    iteration_duration.............: avg=51.37ms min=50ms med=50.45ms p(90)=52.28ms p(95)=54.67ms p(99)=70.31ms max=141.48ms
+    iterations.....................: 30001  499.581975/s
+    vus............................: 27     min=25         max=30 
+    vus_max........................: 100    min=100        max=100
+
+    NETWORK
+    data_received..................: 11 MB  190 kB/s
+    data_sent......................: 6.3 MB 105 kB/s
+
+
+
+
+running (1m00.1s), 0000/0100 VUs, 30001 complete and 0 interrupted iterations
+baseline ✓ [======================================] 0000/0100 VUs  1m0s  500.00 iters/s
+
+======================================================================
+RUN 2: through gateway (TARGET=http://localhost:8080)
+======================================================================
+     execution: local
+        script: bench/chat.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 1000 max VUs, 1m30s max duration (incl. graceful stop):
+              * baseline: 500.00 iterations/s for 1m0s (maxVUs: 100-1000, gracefulStop: 30s)
+
+
+
+  █ THRESHOLDS 
+
+    http_req_failed
+    ✓ 'rate<0.001' rate=0.00%
+
+
+  █ TOTAL RESULTS 
+
+    checks_total.......: 30000   499.586123/s
+    checks_succeeded...: 100.00% 30000 out of 30000
+    checks_failed......: 0.00%   0 out of 30000
+
+    ✓ status is 200
+
+    HTTP
+    http_req_duration..............: avg=52.09ms min=50ms med=50.55ms p(90)=54.3ms  p(95)=58.22ms p(99)=80.08ms max=158.24ms
+      { expected_response:true }...: avg=52.09ms min=50ms med=50.55ms p(90)=54.3ms  p(95)=58.22ms p(99)=80.08ms max=158.24ms
+    http_req_failed................: 0.00%  0 out of 30000
+    http_reqs......................: 30000  499.586123/s
+
+    EXECUTION
+    iteration_duration.............: avg=52.15ms min=50ms med=50.59ms p(90)=54.41ms p(95)=58.33ms p(99)=80.09ms max=158.24ms
+    iterations.....................: 30000  499.586123/s
+    vus............................: 26     min=24         max=33 
+    vus_max........................: 100    min=100        max=100
+
+    NETWORK
+    data_received..................: 14 MB  230 kB/s
+    data_sent......................: 6.3 MB 105 kB/s
+
+
+
+
+running (1m00.0s), 0000/0100 VUs, 30000 complete and 0 interrupted iterations
+baseline ✓ [======================================] 0000/0100 VUs  1m0s  500.00 iters/s
