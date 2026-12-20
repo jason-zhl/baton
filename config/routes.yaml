@@ -1,0 +1,29 @@
+# Baton routing config: which providers exist, and which model aliases go to them.
+# Loaded once at gateway startup; see internal/router.
+
+# Provider instances. Each one becomes one adapter.
+#   type:        which adapter (Go code) speaks this API: openai
+#   base_url:    the API's base URL
+#   api_key_env: name of the environment variable holding the API key
+#                (never the key itself: this file is committed). Omit for no key.
+providers:
+  mock:
+    type: openai
+    base_url: http://localhost:9000/v1
+  # ollama:
+  #   type: openai
+  #   base_url: http://localhost:11434/v1
+  # openai:
+  #   type: openai
+  #   base_url: https://api.openai.com/v1
+  #   api_key_env: OPENAI_API_KEY
+
+# Model aliases: what clients send as "model". Each target is provider/model,
+# where model is the name sent to that provider in place of the alias.
+# Fallbacks are tried in order if the primary fails (M3).
+models:
+  fast:
+    primary: mock/fast
+  # local:
+  #   primary: ollama/llama3.2
+  #   fallbacks: [mock/fast]

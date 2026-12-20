@@ -16,13 +16,14 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jason-zhl/baton/internal/api"
 	"github.com/jason-zhl/baton/internal/providers"
+	"github.com/jason-zhl/baton/internal/router"
 )
 
 // server holds the gateway's dependencies. One is shared by all requests.
 type server struct {
-	provider          providers.Provider
-	timeout           time.Duration
-	streamIdleTimeout time.Duration
+	router            *router.Router // model alias → provider(s); read-only after startup
+	timeout           time.Duration  // limit for each non-streaming provider call
+	streamIdleTimeout time.Duration  // limit for each gap in a stream
 }
 
 // routes builds the router. It's separate from main so tests can use it.
@@ -48,27 +49,43 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "messages must not be empty"))
 		return
 	}
+	if req.Model == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "model is required"))
+		return
+	}
+
+	// Map the alias the client sent to a provider, and the model name that
+	// provider knows it by. Unknown models get a 404, as with OpenAI.
+	targets, err := s.router.Resolve(req.Model)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, errorBody("invalid_request_error",
+			fmt.Sprintf("model %q does not exist", req.Model)))
+		return
+	}
+	target := targets[0] // the primary; never empty, the config requires one. M3 adds fallbacks.
+	req.Model = target.Model
 
 	if req.Stream {
-		s.chatStream(w, r, req)
+		s.chatStream(w, r, req, target.Provider)
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-	resp, err := s.provider.Chat(ctx, req)
+	resp, err := target.Provider.Chat(ctx, req)
 	if err != nil {
 		writeProviderError(w, r, err)
 		return
 	}
 
-	w.Header().Set("X-Baton-Provider", s.provider.Name())
+	w.Header().Set("X-Baton-Provider", target.Provider.Name())
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// chatStream relays a streamed completion from the provider to the client as
-// server-sent events, flushing each chunk as soon as it arrives.
-func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.ChatRequest) {
+// chatStream relays a streamed completion from provider p to the client as
+// server-sent events, flushing each chunk as soon as it arrives. req.Model
+// is already the provider's model name.
+func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.ChatRequest, p providers.Provider) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	idle := time.AfterFunc(s.streamIdleTimeout, cancel)
@@ -87,7 +104,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 		writeProviderError(w, r, err)
 	}
 
-	stream, err := s.provider.ChatStream(ctx, req)
+	stream, err := p.ChatStream(ctx, req)
 	if err != nil {
 		failBeforeStart(err)
 		return
@@ -106,7 +123,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Baton-Provider", s.provider.Name())
+	w.Header().Set("X-Baton-Provider", p.Name())
 	w.WriteHeader(http.StatusOK)
 	// ResponseController finds the real writer's Flush even through middleware
 	// that wraps the ResponseWriter, where w.(http.Flusher) could fail.
@@ -203,24 +220,36 @@ func errorBody(errType, msg string) map[string]any {
 
 func main() {
 	addr := flag.String("addr", ":8080", "listen address")
-	upstream := flag.String("upstream", "http://localhost:9000/v1", "base URL of the OpenAI-compatible provider")
+	configPath := flag.String("config", "config/routes.yaml", "routing config: providers and model aliases")
 	timeout := flag.Duration("timeout", 10*time.Second, "timeout for each provider call")
 	streamIdleTimeout := flag.Duration("stream-idle-timeout", 30*time.Second, "stop a stream if nothing arrives from the provider for this long")
 	flag.Parse()
 
-	// One shared client for the whole process, so connections are pooled and reused.
+	cfg, err := router.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gateway: config %s:\n%v\n", *configPath, err)
+		os.Exit(1)
+	}
+
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 1000
 	transport.MaxIdleConnsPerHost = 1000 // default is 2: far too few for one busy upstream
 	client := &http.Client{Transport: transport}
 
+	rt, err := router.New(cfg, client)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gateway: build router: %v\n", err)
+		os.Exit(1)
+	}
+
 	s := &server{
-		provider:          providers.NewOpenAICompatible("mock", *upstream, "", client),
+		router:            rt,
 		timeout:           *timeout,
 		streamIdleTimeout: *streamIdleTimeout,
 	}
 
-	slog.Info("gateway listening", "addr", *addr, "upstream", *upstream)
+	slog.Info("gateway listening", "addr", *addr, "config", *configPath,
+		"providers", len(cfg.Providers), "models", len(cfg.Models))
 	if err := http.ListenAndServe(*addr, s.routes()); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
