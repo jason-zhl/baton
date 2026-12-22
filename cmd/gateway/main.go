@@ -179,12 +179,15 @@ func writeEvent(w io.Writer, rc *http.ResponseController, v any) error {
 // writeProviderError turns a failed provider call into the right response for the client.
 func writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
 	var upErr *providers.UpstreamError
+	var reqErr *providers.RequestError
 	switch {
 	case r.Context().Err() != nil:
 		// The client disconnected. Nobody is left to read a response.
 		slog.Debug("client cancelled", "err", err)
 	case errors.Is(err, context.DeadlineExceeded):
 		writeJSON(w, http.StatusGatewayTimeout, errorBody("timeout", "provider timed out"))
+	case errors.As(err, &reqErr):
+		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", reqErr.Message))
 	case errors.As(err, &upErr) && upErr.StatusCode < 500:
 		// The provider rejected the request itself: pass its answer through.
 		w.Header().Set("Content-Type", "application/json")

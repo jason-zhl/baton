@@ -42,6 +42,9 @@ var factories = map[string]factory{
 	"openai": func(name, baseURL, apiKey string, client *http.Client) providers.Provider {
 		return providers.NewOpenAICompatible(name, baseURL, apiKey, client)
 	},
+	"anthropic": func(name, baseURL, apiKey string, client *http.Client) providers.Provider {
+		return providers.NewAnthropic(name, baseURL, apiKey, client)
+	},
 }
 
 // Load reads the config file at path and validates it.

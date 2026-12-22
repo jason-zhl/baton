@@ -277,6 +277,7 @@ func TestChatProviderErrors(t *testing.T) {
 		{"wrapped timeout", errors.Join(errors.New("post failed"), context.DeadlineExceeded), http.StatusGatewayTimeout, "timeout"},
 		{"provider 5xx", &providers.UpstreamError{StatusCode: 500, Body: []byte(`{}`)}, http.StatusBadGateway, "upstream_error"},
 		{"provider unreachable", errors.New("connection refused"), http.StatusBadGateway, "upstream_error"},
+		{"request can't be translated", &providers.RequestError{Message: "role \"tool\" is not supported"}, http.StatusBadRequest, "invalid_request_error"},
 		{
 			"provider 4xx passed through",
 			&providers.UpstreamError{StatusCode: 400, Body: []byte(`{"error":{"message":"bad","type":"invalid_request_error"}}`)},

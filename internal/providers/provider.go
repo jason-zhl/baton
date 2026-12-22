@@ -34,6 +34,13 @@ func (e *StreamError) Error() string {
 	return fmt.Sprintf("provider stream error (%s): %s", e.Type, e.Message)
 }
 
+// RequestError means the request can't be translated for this provider.
+type RequestError struct {
+	Message string
+}
+
+func (e *RequestError) Error() string { return e.Message }
+
 // UpstreamError means the provider answered, but with a non-200 status.
 type UpstreamError struct {
 	StatusCode int
