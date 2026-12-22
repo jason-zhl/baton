@@ -160,7 +160,7 @@ func TestAnthropicChatResponse(t *testing.T) {
 	}
 }
 
-func TestFinishReason(t *testing.T) {
+func TestAnthropicFinishReason(t *testing.T) {
 	for stop, want := range map[string]string{
 		"end_turn":      "stop",
 		"stop_sequence": "stop",
@@ -170,8 +170,8 @@ func TestFinishReason(t *testing.T) {
 		"refusal":       "content_filter",
 		"something_new": "stop",
 	} {
-		if got := finishReason(stop); got != want {
-			t.Errorf("finishReason(%q) = %q, want %q", stop, got, want)
+		if got := anthropicFinishReason(stop); got != want {
+			t.Errorf("anthropicFinishReason(%q) = %q, want %q", stop, got, want)
 		}
 	}
 }

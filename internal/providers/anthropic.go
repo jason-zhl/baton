@@ -189,7 +189,7 @@ func (p *Anthropic) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatRes
 		Model:   ar.Model,
 		Choices: []api.Choice{{
 			Message:      api.Message{Role: "assistant", Content: text.String()},
-			FinishReason: finishReason(ar.StopReason),
+			FinishReason: anthropicFinishReason(ar.StopReason),
 		}},
 		Usage: api.Usage{
 			PromptTokens:     prompt,
@@ -199,8 +199,8 @@ func (p *Anthropic) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatRes
 	}, nil
 }
 
-// finishReason maps an Anthropic stop_reason to OpenAI's finish_reason.
-func finishReason(stop string) string {
+// anthropicFinishReason maps an Anthropic stop_reason to OpenAI's finish_reason.
+func anthropicFinishReason(stop string) string {
 	switch stop {
 	case "max_tokens":
 		return "length"
@@ -275,7 +275,7 @@ func (s *anthropicStream) Recv() (*api.ChatChunk, error) {
 			}
 		case "message_delta":
 			if e.Delta.StopReason != "" {
-				fr := finishReason(e.Delta.StopReason)
+				fr := anthropicFinishReason(e.Delta.StopReason)
 				return s.chunk(api.Delta{}, &fr), nil
 			}
 		case "message_stop":
