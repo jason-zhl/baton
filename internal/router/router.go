@@ -45,6 +45,9 @@ var factories = map[string]factory{
 	"anthropic": func(name, baseURL, apiKey string, client *http.Client) providers.Provider {
 		return providers.NewAnthropic(name, baseURL, apiKey, client)
 	},
+	"gemini": func(name, baseURL, apiKey string, client *http.Client) providers.Provider {
+		return providers.NewGemini(name, baseURL, apiKey, client)
+	},
 }
 
 // Load reads the config file at path and validates it.
