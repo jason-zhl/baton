@@ -92,25 +92,14 @@ func (p *Anthropic) toAnthropic(req api.ChatRequest) (anthropicRequest, error) {
 			"provider", p.name, "temperature", req.Temperature, "top_p", req.TopP)
 	}
 
-	var system []string
-	for _, m := range req.Messages {
-		switch m.Role {
-		case "system", "developer":
-			system = append(system, m.Content)
-		case "user", "assistant":
-			if n := len(out.Messages); n > 0 && out.Messages[n-1].Role == m.Role {
-				out.Messages[n-1].Content += "\n\n" + m.Content // the API expects alternating roles
-				continue
-			}
-			out.Messages = append(out.Messages, anthropicMessage{Role: m.Role, Content: m.Content})
-		default:
-			return anthropicRequest{}, &RequestError{Message: fmt.Sprintf("role %q is not supported", m.Role)}
-		}
+	system, turns, err := splitMessages(req.Messages)
+	if err != nil {
+		return anthropicRequest{}, err
 	}
-	if len(out.Messages) == 0 {
-		return anthropicRequest{}, &RequestError{Message: "at least one user or assistant message is required"}
+	out.System = system
+	for _, t := range turns {
+		out.Messages = append(out.Messages, anthropicMessage{Role: t.Role, Content: t.Content})
 	}
-	out.System = strings.Join(system, "\n\n")
 	return out, nil
 }
 

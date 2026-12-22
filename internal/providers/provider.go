@@ -4,6 +4,7 @@ package providers
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jason-zhl/baton/internal/api"
 )
@@ -49,4 +50,27 @@ type UpstreamError struct {
 
 func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("provider returned status %d", e.StatusCode)
+}
+
+// splitMessages separates system/developer messages and merges consecutive same-role turns.
+func splitMessages(msgs []api.Message) (system string, turns []api.Message, err error) {
+	var sys []string
+	for _, m := range msgs {
+		switch m.Role {
+		case "system", "developer":
+			sys = append(sys, m.Content)
+		case "user", "assistant":
+			if n := len(turns); n > 0 && turns[n-1].Role == m.Role {
+				turns[n-1].Content += "\n\n" + m.Content
+				continue
+			}
+			turns = append(turns, api.Message{Role: m.Role, Content: m.Content})
+		default:
+			return "", nil, &RequestError{Message: fmt.Sprintf("role %q is not supported", m.Role)}
+		}
+	}
+	if len(turns) == 0 {
+		return "", nil, &RequestError{Message: "at least one user or assistant message is required"}
+	}
+	return strings.Join(sys, "\n\n"), turns, nil
 }
