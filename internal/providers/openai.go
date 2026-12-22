@@ -1,10 +1,10 @@
 package providers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,8 +12,7 @@ import (
 	"github.com/jason-zhl/baton/internal/api"
 )
 
-// OpenAICompatible talks to any server that speaks the OpenAI Chat Completions
-// API: OpenAI itself, Ollama, vLLM, and Baton's mock provider.
+// OpenAICompatible is the adapter for OpenAI-format APIs: OpenAI, Ollama, vLLM, the mock.
 type OpenAICompatible struct {
 	name    string
 	baseURL string // includes /v1, e.g. http://localhost:9000/v1
@@ -27,16 +26,13 @@ func NewOpenAICompatible(name, baseURL, apiKey string, client *http.Client) *Ope
 
 func (p *OpenAICompatible) Name() string { return p.name }
 
-// drainAndClose reads the rest of body and closes it, so the connection can be
-// reused. Errors are ignored: a failure only means the connection won't be reused.
+// drainAndClose empties and closes body so its connection can be reused.
 func drainAndClose(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, body)
 	_ = body.Close()
 }
 
-// post sends req to the chat completions endpoint. A non-200 answer comes back
-// as *UpstreamError, with its body already read and closed; on success the
-// caller owns resp.Body and must close it.
+// post sends req; a non-200 becomes *UpstreamError. The caller closes resp.Body.
 func (p *OpenAICompatible) post(ctx context.Context, req api.ChatRequest) (*http.Response, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -57,7 +53,7 @@ func (p *OpenAICompatible) post(ctx context.Context, req api.ChatRequest) (*http
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, err // network error, or ctx cancelled / timed out
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -69,7 +65,7 @@ func (p *OpenAICompatible) post(ctx context.Context, req api.ChatRequest) (*http
 }
 
 func (p *OpenAICompatible) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatResponse, error) {
-	req.Stream = false // req is a copy: this doesn't change the caller's value
+	req.Stream = false // req is a copy
 
 	resp, err := p.post(ctx, req)
 	if err != nil {
@@ -84,8 +80,7 @@ func (p *OpenAICompatible) Chat(ctx context.Context, req api.ChatRequest) (*api.
 	return &out, nil
 }
 
-// ChatStream starts a streamed completion. Errors before the stream opens
-// (network, non-200 status) are returned here; errors after that come from Recv.
+// ChatStream returns errors before the stream opens; later ones come from Recv.
 func (p *OpenAICompatible) ChatStream(ctx context.Context, req api.ChatRequest) (Stream, error) {
 	req.Stream = true
 
@@ -93,67 +88,47 @@ func (p *OpenAICompatible) ChatStream(ctx context.Context, req api.ChatRequest) 
 	if err != nil {
 		return nil, err
 	}
-
-	sc := bufio.NewScanner(resp.Body)
-	// Lines longer than the default 64 KB limit make Scan fail; large
-	// tool-call arguments can come close, so allow up to 1 MB.
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	return &sseStream{body: resp.Body, scanner: sc}, nil
+	return &openaiStream{sse: newSSEReader(resp.Body)}, nil
 }
 
-// sseStream reads OpenAI-style server-sent events from a response body.
-// It assumes one "data:" line per event, which is what OpenAI-compatible
-// servers send.
-type sseStream struct {
-	body    io.ReadCloser
-	scanner *bufio.Scanner
-	done    bool // [DONE] was seen
+// openaiStream decodes OpenAI stream events, which are already Baton's chunk format.
+type openaiStream struct {
+	sse  *sseReader
+	done bool // [DONE] was seen
 }
 
-func (s *sseStream) Recv() (*api.ChatChunk, error) {
+func (s *openaiStream) Recv() (*api.ChatChunk, error) {
 	if s.done {
 		return nil, io.EOF
 	}
 
-	for s.scanner.Scan() {
-		line := s.scanner.Bytes() // the scanner strips the line ending, \n or \r\n
-
-		// Skip blank lines (event separators), ": comments" (keep-alives), and
-		// fields OpenAI doesn't use (event:, id:, retry:).
-		data, ok := bytes.CutPrefix(line, []byte("data:"))
-		if !ok {
-			continue
-		}
-		data = bytes.TrimPrefix(data, []byte(" ")) // the space after "data:" is optional
-
-		if string(data) == "[DONE]" {
-			s.done = true
-			return nil, io.EOF
-		}
-
-		// A provider can report a failure partway through as an error event.
-		// Without checking for it, it would decode as an empty chunk.
-		var ev struct {
-			api.ChatChunk
-			Error *StreamError `json:"error"`
-		}
-		if err := json.Unmarshal(data, &ev); err != nil {
-			return nil, fmt.Errorf("decode chunk: %w", err)
-		}
-		if ev.Error != nil {
-			return nil, ev.Error
-		}
-		return &ev.ChatChunk, nil
+	ev, err := s.sse.next()
+	if errors.Is(err, io.EOF) {
+		return nil, io.ErrUnexpectedEOF // no [DONE]: cut off
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	if err := s.scanner.Err(); err != nil {
-		return nil, err // read failed: connection dropped, or ctx cancelled
+	if string(ev.data) == "[DONE]" {
+		s.done = true
+		return nil, io.EOF
 	}
-	return nil, io.ErrUnexpectedEOF // body ended without [DONE]: the stream was cut off
+
+	// Error events would otherwise decode as empty chunks.
+	var msg struct {
+		api.ChatChunk
+		Error *StreamError `json:"error"`
+	}
+	if err := json.Unmarshal(ev.data, &msg); err != nil {
+		return nil, fmt.Errorf("decode chunk: %w", err)
+	}
+	if msg.Error != nil {
+		return nil, msg.Error
+	}
+	return &msg.ChatChunk, nil
 }
 
-// Close closes the body without draining it: the rest of an abandoned stream
-// could take a long time to arrive, and isn't worth it to save the connection.
-func (s *sseStream) Close() error {
-	return s.body.Close()
+func (s *openaiStream) Close() error {
+	return s.sse.close()
 }
