@@ -172,7 +172,7 @@ func geminiToOpenAIError(body []byte) []byte {
 	if err := json.Unmarshal(body, &e); err != nil || e.Error.Status == "" {
 		e.Error.Status, e.Error.Message = "upstream_error", strings.TrimSpace(string(body))
 	}
-	out, _ := json.Marshal(map[string]any{"error": map[string]string{"type": e.Error.Status, "message": e.Error.Message}})
+	out, _ := json.Marshal(api.ErrorBody(e.Error.Status, e.Error.Message))
 	return out
 }
 

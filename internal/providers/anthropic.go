@@ -157,7 +157,7 @@ func (p *Anthropic) toOpenAIError(body []byte) []byte {
 	if e.RequestID != "" {
 		slog.Info("anthropic error", "provider", p.name, "type", e.Error.Type, "request_id", e.RequestID)
 	}
-	out, _ := json.Marshal(map[string]any{"error": map[string]string{"type": e.Error.Type, "message": e.Error.Message}})
+	out, _ := json.Marshal(api.ErrorBody(e.Error.Type, e.Error.Message))
 	return out
 }
 

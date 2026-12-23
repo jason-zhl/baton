@@ -42,15 +42,15 @@ func (s *server) routes() http.Handler {
 func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	var req api.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "invalid JSON"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "invalid JSON"))
 		return
 	}
 	if len(req.Messages) == 0 {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "messages must not be empty"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "messages must not be empty"))
 		return
 	}
 	if req.Model == "" {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "model is required"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "model is required"))
 		return
 	}
 
@@ -58,7 +58,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	// provider knows it by. Unknown models get a 404, as with OpenAI.
 	targets, err := s.router.Resolve(req.Model)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, errorBody("invalid_request_error",
+		api.WriteJSON(w, http.StatusNotFound, api.ErrorBody("invalid_request_error",
 			fmt.Sprintf("model %q does not exist", req.Model)))
 		return
 	}
@@ -79,7 +79,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("X-Baton-Provider", target.Provider.Name())
-	writeJSON(w, http.StatusOK, resp)
+	api.WriteJSON(w, http.StatusOK, resp)
 }
 
 // chatStream relays a streamed completion from provider p to the client as
@@ -98,7 +98,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 	// Until the first byte goes out, a failure can still get a proper status code.
 	failBeforeStart := func(err error) {
 		if idleTimedOut() {
-			writeJSON(w, http.StatusGatewayTimeout, errorBody("timeout", "provider stopped responding"))
+			api.WriteJSON(w, http.StatusGatewayTimeout, api.ErrorBody("timeout", "provider stopped responding"))
 			return
 		}
 		writeProviderError(w, r, err)
@@ -130,7 +130,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 	rc := http.NewResponseController(w)
 
 	for err == nil {
-		if werr := writeEvent(w, rc, chunk); werr != nil {
+		if werr := api.WriteEvent(w, rc, chunk); werr != nil {
 			slog.Debug("client gone mid-stream", "err", werr)
 			return
 		}
@@ -139,8 +139,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 	}
 
 	if errors.Is(err, io.EOF) {
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		_ = rc.Flush() // client gone if these fail; nothing to do
+		_ = api.WriteDone(w, rc) // client gone if this fails; nothing to do
 		return
 	}
 
@@ -160,20 +159,7 @@ func (s *server) chatStream(w http.ResponseWriter, r *http.Request, req api.Chat
 		errType, msg = se.Type, se.Message
 	}
 	slog.Warn("stream broke mid-way", "err", err)
-	_ = writeEvent(w, rc, errorBody(errType, msg))
-}
-
-// writeEvent sends v as one SSE event and flushes it to the client.
-// An error means the client is gone.
-func writeEvent(w io.Writer, rc *http.ResponseController, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-		return err
-	}
-	return rc.Flush()
+	_ = api.WriteEvent(w, rc, api.ErrorBody(errType, msg))
 }
 
 // writeProviderError turns a failed provider call into the right response for the client.
@@ -185,9 +171,9 @@ func writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
 		// The client disconnected. Nobody is left to read a response.
 		slog.Debug("client cancelled", "err", err)
 	case errors.Is(err, context.DeadlineExceeded):
-		writeJSON(w, http.StatusGatewayTimeout, errorBody("timeout", "provider timed out"))
+		api.WriteJSON(w, http.StatusGatewayTimeout, api.ErrorBody("timeout", "provider timed out"))
 	case errors.As(err, &reqErr):
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", reqErr.Message))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", reqErr.Message))
 	case errors.As(err, &upErr) && upErr.StatusCode < 500:
 		// The provider rejected the request itself: pass its answer through.
 		w.Header().Set("Content-Type", "application/json")
@@ -195,7 +181,7 @@ func writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
 		_, _ = w.Write(upErr.Body) // client gone if this fails; nothing to do
 	default:
 		slog.Warn("provider call failed", "err", err)
-		writeJSON(w, http.StatusBadGateway, errorBody("upstream_error", "provider request failed"))
+		api.WriteJSON(w, http.StatusBadGateway, api.ErrorBody("upstream_error", "provider request failed"))
 	}
 }
 
@@ -205,20 +191,6 @@ func requestIDHeader(next http.Handler) http.Handler {
 		w.Header().Set("X-Baton-Request-Id", middleware.GetReqID(r.Context()))
 		next.ServeHTTP(w, r)
 	})
-}
-
-// writeJSON sends v as JSON with the given status code.
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		slog.Warn("write response failed", "err", err)
-	}
-}
-
-// errorBody builds an error in OpenAI's format.
-func errorBody(errType, msg string) map[string]any {
-	return map[string]any{"error": map[string]string{"message": msg, "type": errType}}
 }
 
 func main() {

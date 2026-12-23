@@ -61,48 +61,18 @@ func (m *mock) getConfig() config {
 	return m.cfg
 }
 
-// writeJSON sends v as JSON with the given status code
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		slog.Warn("Write response failed", "err", err)
-	}
-}
-
-// errorBody builds an error in OpenAI format
-func errorBody(errType, msg string) map[string]any {
-	return map[string]any{
-		"error": map[string]any{"message": msg, "type": errType},
-	}
-}
-
-// writeEvent sends v as one SSE event and flushes it to the client right away.
-// An error means the client is gone.
-func writeEvent(w http.ResponseWriter, f http.Flusher, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-		return err
-	}
-	f.Flush()
-	return nil
-}
-
 // stream sends reply as a series of SSE chunks in OpenAI's streaming format,
 // pausing cfg.chunkDelay() between chunks, and ends with "data: [DONE]".
 func stream(w http.ResponseWriter, r *http.Request, cfg config, model, reply string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSON(w, http.StatusInternalServerError, errorBody("server_error", "streaming unsupported"))
+	if _, ok := w.(http.Flusher); !ok {
+		api.WriteJSON(w, http.StatusInternalServerError, api.ErrorBody("server_error", "streaming unsupported"))
 		return
 	}
 
 	// Headers must be set before the first write, which sends 200.
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
 
 	// Every chunk in one stream shares the same id and created time.
 	base := api.ChatChunk{
@@ -117,7 +87,7 @@ func stream(w http.ResponseWriter, r *http.Request, cfg config, model, reply str
 		return c
 	}
 
-	if err := writeEvent(w, flusher, chunk(api.Delta{Role: "assistant"}, nil)); err != nil {
+	if err := api.WriteEvent(w, rc, chunk(api.Delta{Role: "assistant"}, nil)); err != nil {
 		return
 	}
 
@@ -130,28 +100,27 @@ func stream(w http.ResponseWriter, r *http.Request, cfg config, model, reply str
 				return
 			}
 		}
-		if err := writeEvent(w, flusher, chunk(api.Delta{Content: piece}, nil)); err != nil {
+		if err := api.WriteEvent(w, rc, chunk(api.Delta{Content: piece}, nil)); err != nil {
 			return
 		}
 	}
 
 	stop := "stop"
-	if err := writeEvent(w, flusher, chunk(api.Delta{}, &stop)); err != nil {
+	if err := api.WriteEvent(w, rc, chunk(api.Delta{}, &stop)); err != nil {
 		return
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	_ = api.WriteDone(w, rc)
 }
 
 // chat handles a POST /v1/chat/completions endpoint
 func (m *mock) chat(w http.ResponseWriter, r *http.Request) {
 	var req api.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "invalid JSON"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "invalid JSON"))
 		return
 	}
 	if len(req.Messages) == 0 {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "messages must not be empty"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "messages must not be empty"))
 		return
 	}
 
@@ -167,7 +136,7 @@ func (m *mock) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rand.Float64() < cfg.ErrorRate {
-		writeJSON(w, http.StatusInternalServerError, errorBody("server_error", "mock provider failure"))
+		api.WriteJSON(w, http.StatusInternalServerError, api.ErrorBody("server_error", "mock provider failure"))
 		return
 	}
 
@@ -193,12 +162,12 @@ func (m *mock) chat(w http.ResponseWriter, r *http.Request) {
 			TotalTokens:      15,
 		},
 	}
-	writeJSON(w, http.StatusOK, resp)
+	api.WriteJSON(w, http.StatusOK, resp)
 }
 
 // getAdminConfig handles GET /admin/config: returns the current config.
 func (m *mock) getAdminConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, m.getConfig())
+	api.WriteJSON(w, http.StatusOK, m.getConfig())
 }
 
 // putAdminConfig handles PUT /admin/config. It updates only the fields in the
@@ -207,7 +176,7 @@ func (m *mock) putAdminConfig(w http.ResponseWriter, r *http.Request) {
 	// Read the body before taking the lock, so a slow client never blocks chat requests.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "could not read body"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "could not read body"))
 		return
 	}
 
@@ -218,18 +187,18 @@ func (m *mock) putAdminConfig(w http.ResponseWriter, r *http.Request) {
 
 	cfg := m.cfg // decode on top of a copy: fields missing from the JSON keep their values
 	if err := json.Unmarshal(body, &cfg); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", "invalid JSON"))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", "invalid JSON"))
 		return
 	}
 	if err := cfg.validate(); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("invalid_request_error", err.Error()))
+		api.WriteJSON(w, http.StatusBadRequest, api.ErrorBody("invalid_request_error", err.Error()))
 		return
 	}
 
 	m.cfg = cfg
 	slog.Info("config updated", "latency_ms", cfg.LatencyMs, "jitter_ms", cfg.JitterMs,
 		"error_rate", cfg.ErrorRate, "chunk_delay_ms", cfg.ChunkDelayMs)
-	writeJSON(w, http.StatusOK, cfg)
+	api.WriteJSON(w, http.StatusOK, cfg)
 }
 
 // parseFlags reads the listen address and starting config from args
